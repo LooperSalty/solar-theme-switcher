@@ -1,0 +1,12 @@
+[Unit]
+Description=Auto day/night theme switcher based on sunrise/sunset
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/solar-theme-switcher
+Restart=on-failure
+RestartSec=30
+
+[Install]
+WantedBy=graphical-session.target

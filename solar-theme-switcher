@@ -1,0 +1,153 @@
+#!/usr/bin/env python3
+"""Auto day/night theme switcher based on sunrise/sunset times."""
+
+import argparse
+import configparser
+import logging
+import os
+import sys
+import time
+from datetime import datetime, timedelta
+from pathlib import Path
+
+from astral import LocationInfo
+from astral.sun import sun
+
+# Coordinates for Metz area
+LATITUDE = 49.119696
+LONGITUDE = 6.176355
+
+GTK3_SETTINGS = Path.home() / ".config/gtk-3.0/settings.ini"
+GTK4_SETTINGS = Path.home() / ".config/gtk-4.0/settings.ini"
+
+log = logging.getLogger("solar-theme-switcher")
+
+
+def setup_logging():
+    handler = logging.StreamHandler(sys.stdout)
+    handler.setFormatter(logging.Formatter("%(message)s"))
+    log.addHandler(handler)
+    log.setLevel(logging.INFO)
+
+
+def get_sun_times(date=None):
+    """Return sunrise and sunset as naive local datetimes for the given date."""
+    location = LocationInfo(latitude=LATITUDE, longitude=LONGITUDE)
+    s = sun(location.observer, date=date or datetime.now().date())
+    sunrise = s["sunrise"].astimezone().replace(tzinfo=None)
+    sunset = s["sunset"].astimezone().replace(tzinfo=None)
+    return sunrise, sunset
+
+
+def is_daytime():
+    now = datetime.now()
+    sunrise, sunset = get_sun_times(now.date())
+    return sunrise <= now < sunset
+
+
+def next_transition():
+    """Return (target_datetime, theme_to_apply) for the next transition."""
+    now = datetime.now()
+    sunrise, sunset = get_sun_times(now.date())
+
+    if now < sunrise:
+        # Before sunrise today -> next transition is sunrise (switch to light)
+        return sunrise, "light"
+    elif now < sunset:
+        # Daytime -> next transition is sunset (switch to dark)
+        return sunset, "dark"
+    else:
+        # After sunset -> next transition is tomorrow's sunrise
+        tomorrow_sunrise, _ = get_sun_times(now.date() + timedelta(days=1))
+        return tomorrow_sunrise, "light"
+
+
+def read_current_theme():
+    """Read the current GTK dark preference. Returns 'dark' or 'light'."""
+    if not GTK3_SETTINGS.exists():
+        return None
+    config = configparser.ConfigParser()
+    config.read(GTK3_SETTINGS)
+    try:
+        val = config.get("Settings", "gtk-application-prefer-dark-theme")
+        return "dark" if val in ("1", "true") else "light"
+    except (configparser.NoSectionError, configparser.NoOptionError):
+        return None
+
+
+def set_theme(mode):
+    """Write theme preference to GTK3 and GTK4 settings files.
+
+    The existing ML4W inotify listener will detect the change and run matugen.
+    """
+    dark_gtk3 = "1" if mode == "dark" else "0"
+    dark_gtk4 = "true" if mode == "dark" else "false"
+
+    if GTK3_SETTINGS.exists():
+        text = GTK3_SETTINGS.read_text()
+        text = text.replace(
+            "gtk-application-prefer-dark-theme=1" if mode == "light" else "gtk-application-prefer-dark-theme=0",
+            f"gtk-application-prefer-dark-theme={dark_gtk3}",
+        )
+        GTK3_SETTINGS.write_text(text)
+
+    if GTK4_SETTINGS.exists():
+        text = GTK4_SETTINGS.read_text()
+        text = text.replace(
+            "gtk-application-prefer-dark-theme=true" if mode == "light" else "gtk-application-prefer-dark-theme=false",
+            f"gtk-application-prefer-dark-theme={dark_gtk4}",
+        )
+        GTK4_SETTINGS.write_text(text)
+
+    log.info("Set theme to %s", mode)
+
+
+def apply_correct_theme():
+    """Check current theme and switch if it doesn't match the time of day."""
+    desired = "light" if is_daytime() else "dark"
+    current = read_current_theme()
+    if current != desired:
+        log.info("Theme mismatch: have %s, want %s", current, desired)
+        set_theme(desired)
+    else:
+        log.info("Theme already correct: %s", current)
+
+
+def run_loop():
+    """Main daemon loop: apply theme, then sleep until next transition."""
+    apply_correct_theme()
+
+    while True:
+        target, mode = next_transition()
+        now = datetime.now()
+        wait = (target - now).total_seconds()
+        if wait < 0:
+            wait = 60  # safety fallback
+        log.info(
+            "Next transition: %s -> %s (in %.0f min)",
+            target.strftime("%H:%M"),
+            mode,
+            wait / 60,
+        )
+        time.sleep(wait)
+        set_theme(mode)
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Solar theme switcher")
+    parser.add_argument("--once", action="store_true", help="Apply correct theme once and exit")
+    args = parser.parse_args()
+
+    setup_logging()
+
+    sunrise, sunset = get_sun_times()
+    log.info("Sunrise: %s  Sunset: %s", sunrise.strftime("%H:%M"), sunset.strftime("%H:%M"))
+
+    if args.once:
+        apply_correct_theme()
+    else:
+        run_loop()
+
+
+if __name__ == "__main__":
+    main()
